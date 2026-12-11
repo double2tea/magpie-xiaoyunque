@@ -1,6 +1,7 @@
 import { realpath, stat } from "node:fs/promises"
 import { extname, isAbsolute, resolve } from "node:path"
 import { LOCAL_MEDIA } from "./api.mjs"
+import { createCanvasTimeline } from "./canvas.mjs"
 import { decodeTask, describeModel, encodeTask } from "./media.mjs"
 
 const string = (description) => ({ type: "string", description })
@@ -10,9 +11,11 @@ const base = {
   team_id: string("明确选择个人 0 或所属团队 ID，默认使用供应商账号空间。"),
 }
 const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false })
+const creditScope = { type: "string", enum: ["me", "team"], description: "默认 me；team 查询所选团队，须有相应权限。" }
 
 export function createTools(service) {
   return {
+    canvas_timeline: createCanvasTimeline(service.api),
     models: {
       description: "查看小云雀当前账号可用模型、完整生成参数、创作模式及所属空间；creation_modes 的 request 提供已适配模式的参数与输入字段，须结合 enabled、素材限制和比例／时长政策使用。",
       args: schema({ ...base, kind: { type: "string", enum: ["image", "video"] }, model: string("可选，准确图片名称或视频模型 ID。"), refresh: { type: "boolean" } }, ["kind"]),
@@ -23,6 +26,29 @@ export function createTools(service) {
         const filtered = args.model ? models.filter((model) => (args.kind === "image" ? model.name : model.key) === args.model) : models
         if (args.model && !filtered.length) throw new Error("当前账号没有该模型，请查询模型列表。")
         return { account, accounts, models: filtered.map(describeModel), spaces: await service.api.spaces(auth, context.abort) }
+      },
+    },
+    credit_balance: {
+      description: "查询小云雀账号在所选空间的实时积分余额。scope=team 查询团队积分池，返回有效余额和团队池余额两个字段。",
+      args: schema({ ...base, scope: creditScope }),
+      async execute({ account: selected, team_id, scope = "me" }, context) {
+        if (!creditScope.enum.includes(scope)) throw new Error("scope 须为 me 或 team。")
+        const { auth, account } = await service.api.accountAuth(selected)
+        return { account, scope, ...await service.api.creditBalance(auth, { scope, teamId: team_id, signal: context.abort }) }
+      },
+    },
+    credit_history: {
+      description: "按任务查服务端积分流水，含预扣、实扣和返还。每次返回一页；scope=team 需要团队所有者或管理员权限。默认查东八区最近 30 天，最多 90 天。",
+      args: schema({
+        ...base, scope: creditScope,
+        start_date: string("开始日期 YYYY-MM-DD。"), end_date: string("结束日期 YYYY-MM-DD，含当天。"),
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "每页条数，默认 20。" },
+        cursor: string("上一页的 next_cursor。翻页时沿用原账号、空间、范围和返回的起止日期。"),
+      }),
+      async execute({ account: selected, team_id, scope = "me", ...query }, context) {
+        if (!creditScope.enum.includes(scope)) throw new Error("scope 须为 me 或 team。")
+        const { auth, account } = await service.api.accountAuth(selected)
+        return { account, ...await service.api.creditHistory(auth, { ...query, scope, teamId: team_id, signal: context.abort }) }
       },
     },
     generate: {

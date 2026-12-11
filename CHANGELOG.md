@@ -1,5 +1,14 @@
 # 更新记录
 
+## 0.1.4
+
+- 新增 `canvas_timeline`，调用官方 Canvas SDK 读取已有画布与多轨草稿，按版本预演、保存和回读多轨编辑。
+
+## 0.1.3
+
+- 新增 `credit_balance` 查询有效余额及团队积分池。
+- 新增 `credit_history` 分页查询官方任务积分流水，支持本人及团队范围。
+
 ## 0.1.2
 
 - 新增 `video_process` 工具，支持视频超分（`super_resolution`）与视频擦字幕（`erase_subtitle`），复用 `result` 查询与下载。

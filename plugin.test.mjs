@@ -7,6 +7,7 @@ import pluginEntry, { createService, XiaoyunquePlugin } from "./index.mjs"
 import { credentials, createAPI, fingerprint } from "./api.mjs"
 import { decodeTask, describeModel, encodeTask, modelRows, normalizeRequest, parseRun } from "./media.mjs"
 import { createTools } from "./tools.mjs"
+import { createCanvasTimeline } from "./canvas.mjs"
 
 const auth = { type: "api", key: "fake-test-key-never-real", metadata: { uid: "user-one", teamId: "0" } }
 const image = { key: "internal-image-key", name: "测试图片", kind: "image", supported_ratio_list: [2, 3, 6], image_total_limit: 3, parameter_config: { dimensions: [
@@ -1070,7 +1071,7 @@ test("errors redact account secret and distinguish zero credit", async (context)
   assert.throws(() => decodeTask("xyq1_bad"), /任务/)
 })
 
-test("plugin offers browser and Access Key login, native loader, models, credits and four tools", async (context) => {
+test("plugin offers browser and Access Key login, native loader, models and tools", async (context) => {
   assert.equal(pluginEntry.server, XiaoyunquePlugin)
   const { directory } = await fixture(context)
   const hooks = await XiaoyunquePlugin({ directory })
@@ -1081,10 +1082,152 @@ test("plugin offers browser and Access Key login, native loader, models, credits
   assert.equal(hooks.auth.methods[1].authorize, undefined)
   assert.deepEqual(await hooks.auth.loader(async () => undefined), {})
   assert.deepEqual(await hooks.provider.models({}, {}), {})
-  assert.deepEqual(Object.keys(hooks.tool), ["models", "generate", "video_process", "result"])
+  assert.deepEqual(Object.keys(hooks.tool), ["canvas_timeline", "models", "credit_balance", "credit_history", "generate", "video_process", "result"])
   await writeFile(join(directory, "plugin-auth.json"), JSON.stringify({ xiaoyunque: auth }))
   const selected = await createAPI({ directory }).accountAuth()
   assert.equal(selected.account, "xiaoyunque")
+})
+
+test("credit tools query personal or team balances without changing the account", async (context) => {
+  const { service, directory, calls } = await fixture(context, {
+    fetch: async (_url, init) => {
+      const { scope } = JSON.parse(init.body)
+      return envelope({
+        total_remain_amount: "0",
+        ...(scope === "team" && init.headers["X-Team-Id"] === "123" ? { team_pool_remain_amount: "9007199254740993" } : {}),
+      })
+    },
+  })
+  await writeFile(join(directory, "plugin-auth.json"), JSON.stringify({ xiaoyunque: auth }))
+  const tool = createTools(service).credit_balance
+  assert.deepEqual(await tool.execute({}, {}), {
+    account: "xiaoyunque", scope: "me", team_id: "0", total_remain_amount: "0",
+  })
+  assert.equal(calls[0].init.headers["X-Team-Id"], undefined)
+  await assert.rejects(tool.execute({ scope: "team" }, {}), /指定团队/)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(await tool.execute({ scope: "team", team_id: "123" }, {}), {
+    account: "xiaoyunque", scope: "team", team_id: "123", total_remain_amount: "0", team_pool_remain_amount: "9007199254740993",
+  })
+  assert.equal(calls[1].url.pathname, "/api/biz/v1/skill/get_credit_balance")
+  assert.equal(calls[1].init.headers["X-Team-Id"], "123")
+  assert.deepEqual(JSON.parse(calls[1].init.body), { scope: "team" })
+  await assert.rejects(tool.execute({ scope: "team", team_id: "456" }, {}), /团队积分池余额/)
+})
+
+test("credit history keeps the original team and date window while paging official run charges", async (context) => {
+  const item = { runId: "run-one", preDeducted: 12, deducted: 10, returned: 2, historyIds: ["charge-one"] }
+  const { directory, fetchImpl, calls } = await fixture(context, {
+    fetch: async (_url, init) => JSON.parse(init.body).cursor
+      ? envelope({ items: null, hasMore: false })
+      : envelope({ items: [item], hasMore: true, nextCursor: "page-2" }),
+  })
+  const service = createService({ directory, fetchImpl, now: () => Date.parse("2026-12-09T17:00:00Z") })
+  await writeFile(join(directory, "plugin-auth.json"), JSON.stringify({ xiaoyunque: auth }))
+  const tool = createTools(service).credit_history
+  const query = { team_id: "123", scope: "team", limit: 1 }
+  await assert.rejects(tool.execute({ ...query, cursor: "page-2" }, {}), /起止日期/)
+  await assert.rejects(tool.execute({ ...query, start_date: "2026-02-30" }, {}), /日期无效/)
+  await assert.rejects(tool.execute({ ...query, start_date: "2026-01-01" }, {}), /90 天/)
+  assert.equal(calls.length, 0)
+  const page = await tool.execute(query, {})
+  assert.deepEqual(page, {
+    account: "xiaoyunque", ...query, start_date: "2026-11-11", end_date: "2026-12-10",
+    items: [item], has_more: true, next_cursor: "page-2",
+  })
+  const next = await tool.execute({ ...query, account: page.account, cursor: page.next_cursor, start_date: page.start_date, end_date: page.end_date }, {})
+  assert.deepEqual(next.items, [])
+  assert.equal(next.has_more, false)
+  assert.equal(next.next_cursor, undefined)
+  for (const call of calls) {
+    assert.equal(call.url.pathname, "/api/biz/v1/skill/run_credit_list")
+    assert.equal(call.init.headers["X-Team-Id"], "123")
+  }
+  assert.deepEqual(JSON.parse(calls[1].init.body), {
+    scope: "team", limit: 1, start_date: page.start_date, end_date: page.end_date, cursor: page.next_cursor,
+  })
+})
+
+test("Canvas timeline queries, previews and saves in the original Canvas and team", async () => {
+  const calls = []
+  const accountAuth = async (selected) => ({ auth, account: selected })
+  const invoke = async (_cli, args, input, key) => {
+    calls.push({ args, input, key })
+    return { ok: true, data: { draft: { revision: 6 } } }
+  }
+  const tool = createCanvasTimeline({ accountAuth }, { invoke })
+  const target = { account: "original", team_id: "123", canvas_id: "canvas-one", node_id: "timeline-one" }
+  const commands = [{ type: "set_output_size", payload: { width: 1920, height: 1080 } }]
+  await assert.rejects(tool.execute({ action: "apply", ...target, commands }, {}), /expected_revision/)
+  assert.equal(calls.length, 0)
+  const preview = await tool.execute({ action: "apply", ...target, expected_revision: 5, commands }, {})
+  assert.equal(preview.dry_run, true)
+  assert.equal(calls.length, 1)
+  const saved = await tool.execute({ action: "apply", ...target, expected_revision: 5, commands, dry_run: false }, {})
+  assert.equal(saved.account, target.account)
+  assert.equal(saved.readback.data.draft.revision, 6)
+  assert.deepEqual(calls.map(({ args }) => args.slice(3)), [
+    ["xyq.timeline.apply", "--canvas-id=canvas-one", "--team-id=123", "--file", "-"],
+    ["xyq.timeline.apply", "--canvas-id=canvas-one", "--team-id=123", "--file", "-"],
+    ["xyq.timeline.query", "--canvas-id=canvas-one", "--team-id=123", "--file", "-"],
+  ])
+  assert.deepEqual(calls.map(({ input }) => input), [
+    { nodeId: "timeline-one", expectedRevision: 5, commands, dryRun: true },
+    { nodeId: "timeline-one", expectedRevision: 5, commands, dryRun: false },
+    { nodeId: "timeline-one" },
+  ])
+  assert.ok(calls.every(({ key }) => key === auth.key))
+})
+
+test("Canvas schema expands nested timeline fields without reading account credentials", async () => {
+  const path = "properties.commands.items.properties.payload.properties.timelineRange.properties"
+  const tool = createCanvasTimeline({ accountAuth: () => assert.fail("schema must not read credentials") }, {
+    invoke: async (_cli, args, input, key) => {
+      assert.deepEqual(args, ["canvas", "command", "describe", "xyq.timeline.apply", "--operation", "trim_clip", "--path", path])
+      assert.equal(input, undefined)
+      assert.equal(key, undefined)
+      return { schema_path: path }
+    },
+  })
+  const args = { action: "schema", operation: "trim_clip" }
+  await assert.rejects(tool.execute({ ...args, schema_path: "--help" }, {}), /schema_path/)
+  assert.deepEqual(await tool.execute({ ...args, schema_path: path }, {}), { schema_path: path })
+})
+
+test("removed browser credentials and experimental task IDs make no Skill requests", async (context) => {
+  const { service, calls } = await fixture(context)
+  for (const key of ["sessionid=fake; sid_tt=fake", '[{"name":"sessionid","value":"fake"}]']) {
+    const saved = { type: "api", key }
+    await assert.rejects(service.api.models(saved, "video"), { status: 401 })
+    await assert.rejects(service.api.post(saved, "/api/biz/v1/skill/get_credit_balance", {}), { status: 401 })
+  }
+  const id = encodeTask({
+    kind: "video", thread: "thread-one", run: "run-one", model: "experimental-video",
+    team: "0", account: credentials(auth).account, channel: "web",
+  })
+  await assert.rejects(service.result(auth, id), /在小云雀网页查看该实验任务/)
+  assert.equal(calls.length, 0)
+})
+
+test("Canvas timeline does not retry a failed write and reports a failed readback after success", async () => {
+  const args = {
+    action: "apply", canvas_id: "canvas-one", node_id: "timeline-one", expected_revision: 5,
+    commands: [{ type: "set_output_size", payload: { width: 1920, height: 1080 } }], dry_run: false,
+  }
+  const calls = []
+  const invoke = async (_cli, cliArgs) => {
+    calls.push(cliArgs[3])
+    if (calls.length === 1) throw new Error("STALE_REVISION")
+    if (cliArgs[3] === "xyq.timeline.query") throw new Error("readback failed")
+    return { ok: true }
+  }
+  const tool = createCanvasTimeline({ accountAuth: async () => ({ auth, account: "original" }) }, { invoke })
+  await assert.rejects(tool.execute(args, {}), /STALE_REVISION/)
+  assert.deepEqual(calls, ["xyq.timeline.apply"])
+  const result = await tool.execute(args, {})
+  assert.equal(result.result.ok, true)
+  assert.deepEqual(result.readback, { error: "readback failed" })
+  assert.deepEqual(calls, ["xyq.timeline.apply", "xyq.timeline.apply", "xyq.timeline.query"])
 })
 
 test("manual Access Key credentials use personal space and bind tasks to that key", async (context) => {

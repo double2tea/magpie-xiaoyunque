@@ -113,6 +113,7 @@ export function createService({ directory, fetchImpl = globalThis.fetch, pollMs 
   }
   async function result(auth, id, signal) {
     const task = decodeTask(id)
+    if (task.channel === "web") throw new VendorError("请在小云雀网页查看该实验任务。", 400)
     const identity = credentials(auth)
     if (identity.account !== task.account) throw new VendorError("请使用提交该任务的原小云雀账号查询。", 403)
     let data
@@ -324,8 +325,7 @@ export async function XiaoyunquePlugin(input) {
       },
       async usage(getAuth) {
         const auth = await getAuth()
-        const data = await service.api.post(auth, "/api/biz/v1/skill/get_credit_balance", {})
-        if (typeof data.total_remain_amount !== "string" || !/^\d+$/.test(data.total_remain_amount)) throw new Error("小云雀没有返回有效积分余额。")
+        const data = await service.api.creditBalance(auth)
         const balance = Number(data.total_remain_amount)
         if (!Number.isSafeInteger(balance)) throw new Error("小云雀积分数值超出可表示范围。")
         return {

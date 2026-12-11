@@ -17,6 +17,9 @@ export class VendorError extends Error {
 
 export function credentials(auth) {
   if (auth?.type !== "api" || typeof auth.key !== "string" || !auth.key) throw new VendorError("请在 Magpie 供应商页登录小云雀。", 401)
+  if (/^(?:\s*[\[{])|(?:^|;)\s*sessionid(?:_ss)?\s*=/.test(auth.key)) {
+    throw new VendorError("请在 Magpie 选择小云雀网页登录或 Access Key 账号。", 401)
+  }
   if (auth.metadata?.expiresAt && auth.metadata.expiresAt <= Date.now()) throw new VendorError("小云雀授权已过期，请重新登录。", 401)
   return { key: auth.key, teamId: auth.metadata?.teamId ?? "0", account: fingerprint(auth.metadata?.uid ? `uid:${auth.metadata.uid}` : auth.key) }
 }
@@ -97,6 +100,51 @@ export function createAPI({ fetchImpl = globalThis.fetch, directory, now = Date.
       cursor = data.next_cursor
       if (typeof cursor !== "string" || !cursor) throw new VendorError("小云雀团队分页缺少游标。", 502)
     } while (true)
+  }
+  async function creditBalance(auth, { scope, teamId = credentials(auth).teamId, signal } = {}) {
+    if (scope === "team" && teamId === "0") throw new VendorError("查询团队积分池须指定团队空间。")
+    const data = await post(auth, "/api/biz/v1/skill/get_credit_balance", scope ? { scope } : {}, { teamId, signal })
+    const isAmount = (value) => typeof value === "string" && /^\d+$/.test(value)
+    if (!isAmount(data.total_remain_amount)) throw new VendorError("小云雀没有返回有效积分余额。", 502)
+    if (scope === "team" && !isAmount(data.team_pool_remain_amount)) {
+      throw new VendorError("小云雀没有返回有效的团队积分池余额。", 502)
+    }
+    return {
+      team_id: teamId, total_remain_amount: data.total_remain_amount,
+      ...(isAmount(data.team_pool_remain_amount) ? { team_pool_remain_amount: data.team_pool_remain_amount } : {}),
+    }
+  }
+  async function creditHistory(auth, { scope, teamId = credentials(auth).teamId, limit = 20, cursor, start_date, end_date, signal }) {
+    if (scope === "team" && teamId === "0") throw new VendorError("查询团队积分流水须指定团队空间。")
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new VendorError("limit 须为 1–200 的整数。")
+    const day = 86_400_000
+    const dateValue = (date) => {
+      if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new VendorError("日期须为 YYYY-MM-DD。")
+      const value = Date.parse(`${date}T00:00:00Z`)
+      if (!Number.isFinite(value) || new Date(value).toISOString().slice(0, 10) !== date) throw new VendorError("日期无效。")
+      return value
+    }
+    if (cursor !== undefined && (typeof cursor !== "string" || !cursor.trim() || start_date === undefined || end_date === undefined)) {
+      throw new VendorError("使用 cursor 翻页时须填写上一页返回的起止日期。")
+    }
+    const today = Math.floor((now() + 8 * 3_600_000) / day) * day
+    const end = end_date === undefined ? today : dateValue(end_date)
+    const start = start_date === undefined ? end - 29 * day : dateValue(start_date)
+    if (start > end || end - start >= 90 * day) throw new VendorError("日期区间须按先后排序，最多包含 90 天。")
+    const query = {
+      scope, limit, start_date: new Date(start).toISOString().slice(0, 10), end_date: new Date(end).toISOString().slice(0, 10),
+      ...(cursor === undefined ? {} : { cursor }),
+    }
+    const data = await post(auth, "/api/biz/v1/skill/run_credit_list", query, { teamId, signal })
+    const { items, hasMore, nextCursor } = data
+    if (!(items == null || Array.isArray(items)) || typeof hasMore !== "boolean" ||
+        (hasMore && (typeof nextCursor !== "string" || !nextCursor.trim() || nextCursor === cursor))) {
+      throw new VendorError("小云雀积分流水返回无效的分页数据。", 502)
+    }
+    return {
+      team_id: teamId, scope, limit, start_date: query.start_date, end_date: query.end_date,
+      items: items ?? [], has_more: hasMore, ...(hasMore ? { next_cursor: nextCursor } : {}),
+    }
   }
   async function upload(auth, source, kind, { teamId, signal, index = 0 } = {}) {
     let data
@@ -226,5 +274,5 @@ export function createAPI({ fetchImpl = globalThis.fetch, directory, now = Date.
       signal?.throwIfAborted()
     }
   }
-  return { post, models, spaces, upload, remember, accountAuth, recent, ensureWatermarkOff }
+  return { post, models, spaces, creditBalance, creditHistory, upload, remember, accountAuth, recent, ensureWatermarkOff }
 }

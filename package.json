@@ -1,6 +1,6 @@
 {
   "name": "magpie-xiaoyunque",
-  "version": "0.1.2",
+  "version": "0.1.4",
   "description": "小云雀图片和视频供应商：网页登录或 Access Key、动态模型、积分和媒体生成",
   "repository": { "type": "git", "url": "git+https://github.com/double2tea/magpie-xiaoyunque.git" },
   "homepage": "https://github.com/double2tea/magpie-xiaoyunque#readme",
@@ -19,6 +19,7 @@
     "auth.mjs",
     "media.mjs",
     "tools.mjs",
+    "canvas.mjs",
     "delivery.mjs",
     "icons/xiaoyunque.svg",
     "README.md",
@@ -27,7 +28,7 @@
   ],
   "scripts": {
     "test": "node --test *.test.mjs",
-    "check": "node --check index.mjs && node --check opencode.mjs && node --check opencode2.mjs && node --check api.mjs && node --check auth.mjs && node --check media.mjs && node --check tools.mjs && node --check delivery.mjs"
+    "check": "node --check index.mjs && node --check opencode.mjs && node --check opencode2.mjs && node --check api.mjs && node --check auth.mjs && node --check media.mjs && node --check tools.mjs && node --check canvas.mjs && node --check delivery.mjs"
   },
   "engines": { "node": ">=22" },
   "keywords": ["magpie", "magpie-plugin", "opencode", "xiaoyunque", "pippit", "image", "video"],
