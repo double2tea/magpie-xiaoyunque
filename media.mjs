@@ -4,7 +4,10 @@ const RATIOS = new Map([[0, "adaptive"], [2, "16:9"], [3, "9:16"], [4, "4:3"], [
 const own = (value, key) => Object.hasOwn(value, key)
 const fail = (message) => { throw new VendorError(message) }
 const canonical = (value) => String(value).toLowerCase()
-const ratioLabel = (value) => (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value))) ? RATIOS.get(Number(value)) : undefined
+function ratioLabel(value) {
+  if (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value))) return RATIOS.get(Number(value))
+  if (typeof value === "string" && /^(?:auto|adaptive|[1-9]\d*(?:\.\d+)?:[1-9]\d*(?:\.\d+)?)$/.test(value)) return value
+}
 
 function referenceCapabilities(model) {
   const limits = {}
@@ -66,9 +69,9 @@ function explicitCapabilities(model) {
 
 function modelRatios(model) {
   const dimension = model.parameter_config?.dimensions?.find((entry) => entry.key === "ratio")
-  const values = dimension ? (dimension.option_list ?? []).filter((option) => !option.disabled).map((option) => Number(option.value)) :
+  const values = dimension ? (dimension.option_list ?? []).filter((option) => !option.disabled).map((option) => option.value) :
     model.supported_ratio_list ?? []
-  return [...new Set(values.filter((value) => RATIOS.has(value)).map((value) => RATIOS.get(value)))]
+  return [...new Set(values.map(ratioLabel).filter(Boolean))]
 }
 
 export function modelRows(rows) {
@@ -141,6 +144,7 @@ export function modelRows(rows) {
         input: { text: true, ...references.input, pdf: false },
         output: { text: false, image, video: !image, audio: false, pdf: false },
         ...references.limits,
+        ...(Number.isSafeInteger(model.max_image_size) && model.max_image_size > 0 ? { max_image_size: model.max_image_size } : {}),
         ...(Array.isArray(model.supported_ratio_list) ? { supported_ratio_list: model.supported_ratio_list } : {}),
         ...(model.default_ratio != null ? { default_ratio: model.default_ratio } : {}),
         ...explicitCapabilities(model),
@@ -316,12 +320,15 @@ export function normalizeRequest(kind, body, model) {
   }
   if (ratio !== undefined) {
     if (kind === "image") {
-      const enumerated = typeof ratio === "number" || /^\d+$/.test(String(ratio)) ? Number(ratio) :
-        [...RATIOS].find(([, label]) => label === ratio)?.[0]
-      if (!RATIOS.has(enumerated)) fail("图片比例不支持。")
-      params.ratio = enumerated
+      const dimension = model.parameter_config?.dimensions?.find(entry => entry.key === "ratio")
+      const options = dimension?.option_list?.map(option => option.value) ?? model.supported_ratio_list ?? []
+      // Combined size reserves auto for an unspecified ratio. Adaptive explicitly selects original.
+      const label = ratio === "adaptive" && options.includes("auto") ? "auto" : ratioLabel(ratio)
+      const numeric = [...RATIOS].find(([, value]) => value === label)?.[0]
+      if (!label || (numeric === undefined && !options.includes(label))) fail("图片比例不支持。")
+      params.ratio = options.includes(label) ? label : numeric
     } else {
-      const resolved = ratioLabel(ratio) ?? (typeof ratio === "string" && [...RATIOS.values()].includes(ratio) ? ratio : undefined)
+      const resolved = ratioLabel(ratio)
       if (!resolved) fail("视频比例不支持。")
       params.ratio = resolved
     }
@@ -397,7 +404,7 @@ export function normalizeRequest(kind, body, model) {
   }
   if (referenceSupport.limits.total_limit !== undefined && images.length + videos.length + audios.length > referenceSupport.limits.total_limit) fail("参考素材总数超过模型上限。")
   if (kind === "image" && params.ratio !== undefined && !model.parameter_config?.dimensions?.some((dimension) => dimension.key === "ratio") &&
-      Array.isArray(model.supported_ratio_list) && !model.supported_ratio_list.includes(params.ratio)) fail("模型不支持所选比例。")
+      Array.isArray(model.supported_ratio_list) && !modelRatios(model).includes(ratioLabel(params.ratio))) fail("模型不支持所选比例。")
   if (kind === "video") {
     const modes = model.creation_mode_config?.modes ?? []
     let modeKey = "reference_generation"
@@ -423,7 +430,7 @@ export function normalizeRequest(kind, body, model) {
     if (requiredVideoCount > 0 && videos.length !== requiredVideoCount) fail(`所选模式须提供 ${requiredVideoCount} 条参考视频。`)
     if (params.ratio !== undefined && mode?.ratio_policy?.value_mode !== "smart" &&
         !model.parameter_config?.dimensions?.some((dimension) => dimension.key === "ratio") && Array.isArray(model.supported_ratio_list) &&
-        !model.supported_ratio_list.some((ratio) => RATIOS.get(ratio) === params.ratio)) fail("模型不支持所选视频比例。")
+        !modelRatios(model).includes(params.ratio)) fail("模型不支持所选视频比例。")
   }
   validateDimensions(model, params)
   let adaptation
@@ -446,6 +453,12 @@ export function buildSubmission(kind, normalized, model, assets) {
   if (kind === "image") {
     const settings = { image_model: model.key }
     for (const [key, value] of Object.entries(params)) settings[({ effort: "image_effort", n: "generate_image_count" }[key] ?? key)] = value
+    // The option matrix uses labels, but the image agent may declare numeric wire IDs.
+    if (typeof settings.ratio === "string" && model.supported_ratio_list?.length) {
+      const label = settings.ratio === "auto" ? "adaptive" : settings.ratio
+      const id = model.supported_ratio_list.find(value => ratioLabel(value) === label)
+      if (id != null && /^\d+$/.test(String(id))) settings.ratio = Number(id)
+    }
     return {
       agent_name: "pippit_nest_agent", message: prompt, platform: "magpie", general_agent_settings: settings,
       ...(assets.images.length ? { asset_ids: assets.images } : {}),
